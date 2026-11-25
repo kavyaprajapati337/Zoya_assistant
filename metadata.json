@@ -1,0 +1,7 @@
+{
+  "name": " Zoya AI assistant",
+  "description": "A smart, playful, emotionally intelligent female AI assistant created by Kavya.",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}
