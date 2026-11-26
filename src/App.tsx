@@ -151,6 +151,10 @@ export default function App() {
         
         session.onStateChange = (state) => {
           setAppState(state);
+          if (state === "idle") {
+            setIsSessionActive(false);
+            liveSessionRef.current = null;
+          }
         };
         
         session.onMessage = (sender, text) => {

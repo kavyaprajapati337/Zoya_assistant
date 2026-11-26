@@ -1,197 +1,195 @@
-import { GoogleGenAI, LiveServerMessage, Modality, Type } from "@google/genai";
-import { processCommand } from "./commandService";
-import { ZOYA_SYSTEM_INSTRUCTION } from "./zoyaPersona";
-
-const systemInstruction = ZOYA_SYSTEM_INSTRUCTION;
-
 export class LiveSessionManager {
-  private ai: GoogleGenAI;
-  private sessionPromise: Promise<any> | null = null;
+  private ws: WebSocket | null = null;
   private audioContext: AudioContext | null = null;
   private mediaStream: MediaStream | null = null;
   private processor: ScriptProcessorNode | null = null;
   private source: MediaStreamAudioSourceNode | null = null;
-  
+
   // Audio playback state
   private playbackContext: AudioContext | null = null;
   private nextPlayTime: number = 0;
   private isPlaying: boolean = false;
   public isMuted: boolean = false;
-  
+  private isStopped: boolean = false;
+
+  // Transcription buffers per turn
+  private currentUserTranscript: string = "";
+  private currentZoyaTranscript: string = "";
+
   public onStateChange: (state: "idle" | "listening" | "processing" | "speaking") => void = () => {};
   public onMessage: (sender: "user" | "zoya", text: string) => void = () => {};
   public onCommand: (url: string) => void = () => {};
-
-  constructor() {
-    this.ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-  }
+  public onError: (message: string) => void = () => {};
 
   async start() {
-    try {
-      this.onStateChange("processing");
-      
-      // Initialize Audio Contexts
-      const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-      this.audioContext = new AudioContextClass({ sampleRate: 16000 });
-      this.playbackContext = new AudioContextClass({ sampleRate: 24000 });
-      this.nextPlayTime = this.playbackContext.currentTime;
+    this.isStopped = false;
+    this.onStateChange("processing");
 
-      // Get Microphone
-      this.mediaStream = await navigator.mediaDevices.getUserMedia({ 
+    // 1. Request microphone first so permission errors are cleanly surfaced to App.tsx
+    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+    this.audioContext = new AudioContextClass({ sampleRate: 16000 });
+    this.playbackContext = new AudioContextClass({ sampleRate: 24000 });
+    this.nextPlayTime = this.playbackContext.currentTime;
+
+    try {
+      this.mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
           sampleRate: 16000,
           echoCancellation: true,
           noiseSuppression: true,
-        } 
-      });
-
-      this.source = this.audioContext.createMediaStreamSource(this.mediaStream);
-      this.processor = this.audioContext.createScriptProcessor(4096, 1, 1);
-
-      this.processor.onaudioprocess = (e) => {
-        if (!this.sessionPromise) return;
-        const inputData = e.inputBuffer.getChannelData(0);
-        const pcm16 = new Int16Array(inputData.length);
-        for (let i = 0; i < inputData.length; i++) {
-          let s = Math.max(-1, Math.min(1, inputData[i]));
-          pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-        }
-        
-        // Convert to base64
-        const buffer = new ArrayBuffer(pcm16.length * 2);
-        const view = new DataView(buffer);
-        for (let i = 0; i < pcm16.length; i++) {
-          view.setInt16(i * 2, pcm16[i], true);
-        }
-        
-        let binary = '';
-        const bytes = new Uint8Array(buffer);
-        for (let i = 0; i < bytes.byteLength; i++) {
-          binary += String.fromCharCode(bytes[i]);
-        }
-        const base64Data = btoa(binary);
-
-        this.sessionPromise.then(session => {
-          session.sendRealtimeInput({
-            audio: { data: base64Data, mimeType: 'audio/pcm;rate=16000' }
-          });
-        }).catch(err => console.error("Error sending audio", err));
-      };
-
-      this.source.connect(this.processor);
-      this.processor.connect(this.audioContext.destination);
-
-      // Connect to Live API
-      this.sessionPromise = this.ai.live.connect({
-        model: "gemini-3.1-flash-live-preview",
-        config: {
-          responseModalities: [Modality.AUDIO],
-          speechConfig: {
-            voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } },
-          },
-          systemInstruction,
-          inputAudioTranscription: {},
-          outputAudioTranscription: {},
-          tools: [{
-            functionDeclarations: [
-              {
-                name: "executeBrowserAction",
-                description: "Open a website or perform a browser action (like opening YouTube, Spotify, or WhatsApp). Call this when the user asks to open a site, play a song, or send a message.",
-                parameters: {
-                  type: Type.OBJECT,
-                  properties: {
-                    actionType: { type: Type.STRING, description: "Type of action: 'open', 'youtube', 'spotify', 'whatsapp'" },
-                    query: { type: Type.STRING, description: "The search query, website name, or message content." },
-                    target: { type: Type.STRING, description: "The target phone number for WhatsApp, if applicable." }
-                  },
-                  required: ["actionType", "query"]
-                }
-              }
-            ]
-          }]
         },
-        callbacks: {
-          onopen: () => {
-            console.log("Live API Connected");
-            this.onStateChange("listening");
-          },
-          onmessage: async (message: LiveServerMessage) => {
-            // Handle Audio Output
-            const base64Audio = message.serverContent?.modelTurn?.parts?.[0]?.inlineData?.data;
-            if (base64Audio) {
-              this.onStateChange("speaking");
-              this.playAudioChunk(base64Audio);
-            }
+      });
+    } catch (micError) {
+      this.stop();
+      throw micError;
+    }
 
-            // Handle Interruption
-            if (message.serverContent?.interrupted) {
-              this.stopPlayback();
+    if (this.audioContext.state === "suspended") {
+      await this.audioContext.resume();
+    }
+    if (this.playbackContext.state === "suspended") {
+      await this.playbackContext.resume();
+    }
+
+    // 2. Connect to our server-side Live API WebSocket bridge
+    const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const wsUrl = `${wsProtocol}//${window.location.host}/api/live`;
+    const ws = new WebSocket(wsUrl);
+    this.ws = ws;
+
+    this.source = this.audioContext.createMediaStreamSource(this.mediaStream);
+    this.processor = this.audioContext.createScriptProcessor(4096, 1, 1);
+
+    this.processor.onaudioprocess = (e) => {
+      if (this.isStopped || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+
+      const inputData = e.inputBuffer.getChannelData(0);
+      const pcm16 = new Int16Array(inputData.length);
+      for (let i = 0; i < inputData.length; i++) {
+        const s = Math.max(-1, Math.min(1, inputData[i]));
+        pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+      }
+
+      const bytes = new Uint8Array(pcm16.buffer);
+      let binary = "";
+      for (let i = 0; i < bytes.byteLength; i++) {
+        binary += String.fromCharCode(bytes[i]);
+      }
+      const base64Data = btoa(binary);
+
+      this.ws.send(JSON.stringify({ type: "audio", data: base64Data }));
+    };
+
+    this.source.connect(this.processor);
+    this.processor.connect(this.audioContext.destination);
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data) as {
+          type?: string;
+          data?: string;
+          text?: string;
+          url?: string;
+          message?: string;
+        };
+
+        switch (msg.type) {
+          case "open":
+            if (!this.isStopped) {
               this.onStateChange("listening");
             }
+            break;
 
-            // Handle Transcriptions
-            const userText = message.serverContent?.modelTurn?.parts?.[0]?.text;
-            if (userText) {
-               // Output transcription
-               this.onMessage("zoya", userText);
+          case "audio":
+            if (msg.data && !this.isStopped) {
+              this.onStateChange("speaking");
+              this.playAudioChunk(msg.data);
             }
+            break;
 
-            // Handle Function Calls
-            const functionCalls = message.toolCall?.functionCalls;
-            if (functionCalls && functionCalls.length > 0) {
-              for (const call of functionCalls) {
-                if (call.name === "executeBrowserAction") {
-                  const args = call.args as any;
-                  let url = "";
-                  if (args.actionType === "youtube") {
-                    url = `https://www.youtube.com/results?search_query=${encodeURIComponent(args.query)}`;
-                  } else if (args.actionType === "spotify") {
-                    url = `https://open.spotify.com/search/${encodeURIComponent(args.query)}`;
-                  } else if (args.actionType === "whatsapp") {
-                    url = `https://web.whatsapp.com/send?phone=${args.target || ''}&text=${encodeURIComponent(args.query)}`;
-                  } else {
-                    let website = args.query.replace(/\s+/g, "");
-                    if (!website.includes(".")) website += ".com";
-                    url = `https://www.${website}`;
-                  }
-                  
-                  this.onCommand(url);
-                  
-                  // Send tool response
-                  this.sessionPromise?.then(session => {
-                     session.sendToolResponse({
-                       functionResponses: [{
-                         name: call.name,
-                         id: call.id,
-                         response: { result: "Action executed successfully in the browser." }
-                       }]
-                     });
-                  });
-                }
-              }
+          case "interrupted":
+            this.stopPlayback();
+            this.flushZoyaTranscript();
+            if (!this.isStopped) {
+              this.onStateChange("listening");
             }
-          },
-          onclose: () => {
-            console.log("Live API Closed");
+            break;
+
+          case "inputTranscript":
+            if (msg.text) {
+              this.currentUserTranscript += msg.text;
+            }
+            break;
+
+          case "outputTranscript":
+            if (msg.text) {
+              this.flushUserTranscript();
+              this.currentZoyaTranscript += msg.text;
+            }
+            break;
+
+          case "turnComplete":
+            this.flushUserTranscript();
+            this.flushZoyaTranscript();
+            if (!this.isPlaying && !this.isStopped) {
+              this.onStateChange("listening");
+            }
+            break;
+
+          case "command":
+            if (msg.url) {
+              this.onCommand(msg.url);
+            }
+            break;
+
+          case "error":
+            console.error("Live API Error:", msg.message || "Unknown Live API error");
+            this.onError(msg.message || "Live API error");
             this.stop();
-          },
-          onerror: (err) => {
-            console.error("Live API Error:", err);
+            break;
+
+          case "close":
             this.stop();
-          }
+            break;
         }
-      });
+      } catch (err) {
+        console.error("Error parsing Live API server message:", err);
+      }
+    };
 
-    } catch (error) {
-      console.error("Failed to start Live Session:", error);
+    ws.onerror = (err) => {
+      console.error("WebSocket Error:", err);
+      this.onError("WebSocket connection error");
       this.stop();
+    };
+
+    ws.onclose = () => {
+      if (!this.isStopped) {
+        this.stop();
+      }
+    };
+  }
+
+  private flushUserTranscript() {
+    const trimmed = this.currentUserTranscript.trim();
+    if (trimmed) {
+      this.onMessage("user", trimmed);
+      this.currentUserTranscript = "";
+    }
+  }
+
+  private flushZoyaTranscript() {
+    const trimmed = this.currentZoyaTranscript.trim();
+    if (trimmed) {
+      this.onMessage("zoya", trimmed);
+      this.currentZoyaTranscript = "";
     }
   }
 
   private playAudioChunk(base64Data: string) {
     if (!this.playbackContext || this.isMuted) return;
-    
+
     try {
       const binaryString = atob(base64Data);
       const len = binaryString.length;
@@ -205,22 +203,26 @@ export class LiveSessionManager {
       for (let i = 0; i < buffer.length; i++) {
         channelData[i] = buffer[i] / 32768.0;
       }
-      
+
       const source = this.playbackContext.createBufferSource();
       source.buffer = audioBuffer;
       source.connect(this.playbackContext.destination);
-      
+
       const currentTime = this.playbackContext.currentTime;
       if (this.nextPlayTime < currentTime) {
         this.nextPlayTime = currentTime;
       }
-      
+
       source.start(this.nextPlayTime);
       this.nextPlayTime += audioBuffer.duration;
       this.isPlaying = true;
-      
+
       source.onended = () => {
-        if (this.playbackContext && this.playbackContext.currentTime >= this.nextPlayTime - 0.1) {
+        if (
+          !this.isStopped &&
+          this.playbackContext &&
+          this.playbackContext.currentTime >= this.nextPlayTime - 0.1
+        ) {
           this.isPlaying = false;
           this.onStateChange("listening");
         }
@@ -232,7 +234,7 @@ export class LiveSessionManager {
 
   private stopPlayback() {
     if (this.playbackContext) {
-      this.playbackContext.close();
+      this.playbackContext.close().catch(() => {});
       const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
       this.playbackContext = new AudioContextClass({ sampleRate: 24000 });
       this.nextPlayTime = this.playbackContext.currentTime;
@@ -241,6 +243,12 @@ export class LiveSessionManager {
   }
 
   stop() {
+    if (this.isStopped) return;
+    this.isStopped = true;
+
+    this.flushUserTranscript();
+    this.flushZoyaTranscript();
+
     if (this.processor) {
       this.processor.disconnect();
       this.processor = null;
@@ -250,28 +258,32 @@ export class LiveSessionManager {
       this.source = null;
     }
     if (this.mediaStream) {
-      this.mediaStream.getTracks().forEach(t => t.stop());
+      this.mediaStream.getTracks().forEach((t) => t.stop());
       this.mediaStream = null;
     }
     if (this.audioContext) {
-      this.audioContext.close();
+      this.audioContext.close().catch(() => {});
       this.audioContext = null;
     }
-    this.stopPlayback();
-    
-    if (this.sessionPromise) {
-      this.sessionPromise.then(session => session.close()).catch(() => {});
-      this.sessionPromise = null;
+    if (this.playbackContext) {
+      this.playbackContext.close().catch(() => {});
+      this.playbackContext = null;
     }
-    
+    this.isPlaying = false;
+
+    if (this.ws) {
+      if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
+        this.ws.close();
+      }
+      this.ws = null;
+    }
+
     this.onStateChange("idle");
   }
 
   sendText(text: string) {
-    if (this.sessionPromise) {
-      this.sessionPromise.then(session => {
-        session.sendRealtimeInput({ text });
-      });
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: "text", text }));
     }
   }
 }
